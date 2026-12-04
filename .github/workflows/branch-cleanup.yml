@@ -42,6 +42,10 @@ jobs:
         run: |
           set -euo pipefail
           default=$(gh api "repos/$REPO" --jq .default_branch)
+          # A branch name goes into a request path encoded, `/` kept: unencoded,
+          # `gh api` reads a `#` as the end of the path and `%` as an escape.
+          path() { jq -rn --arg b "$1" '$b | split("/") | map(@uri) | join("/")'; }
+          base=$(path "$default")
 
           gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
             --jq '.[] | .head.ref, .base.ref' | sort -u > in-use.txt
@@ -56,8 +60,9 @@ jobs:
             esac
             grep -qxF "$branch" in-use.txt && continue
 
+            ref=$(path "$branch")
             reason=""
-            ahead=$(gh api "repos/$REPO/compare/$default...$branch" --jq .ahead_by 2>/dev/null) || ahead="?"
+            ahead=$(gh api "repos/$REPO/compare/$base...$ref" --jq .ahead_by 2>/dev/null) || ahead="?"
             if [ "$ahead" = "0" ]; then
               reason="nothing $default lacks"
             else
@@ -70,7 +75,7 @@ jobs:
             if [ -z "$reason" ]; then
               echo "- \`$branch\`: $ahead commits not on $default" >> kept.md
             elif [ "$DELETE" = "true" ]; then
-              gh api -X DELETE "repos/$REPO/git/refs/heads/$branch" > /dev/null
+              gh api -X DELETE "repos/$REPO/git/refs/heads/$ref" > /dev/null
               echo "- \`$branch\`: $reason" >> gone.md
             else
               echo "- \`$branch\`: $reason" >> gone.md
