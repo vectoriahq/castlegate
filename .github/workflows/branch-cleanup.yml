@@ -1,0 +1,86 @@
+name: Branch clean-up
+
+# Deletes branches whose work is already on the default branch: a branch with no
+# commits the default branch lacks, or one whose pull request merged and that has
+# not moved since. It never touches the default branch, `gh-pages`, Dependabot's
+# branches, protected branches or a branch an open pull request comes from or
+# merges into. A branch with work the default branch lacks is listed, not deleted.
+#
+# A scheduled run deletes only when the repository variable BRANCH_CLEANUP is
+# `delete` (Settings, Secrets and variables, Actions, Variables); otherwise it
+# lists what it would delete in the run's summary. A run by hand deletes only
+# when its "Delete" box is ticked.
+
+on:
+  schedule:
+    - cron: '23 17 * * 1'
+  workflow_dispatch:
+    inputs:
+      delete:
+        description: Delete the branches, rather than only list them
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: branch-cleanup
+
+jobs:
+  clean-up:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      OWNER: ${{ github.repository_owner }}
+      DELETE: ${{ (github.event_name == 'schedule' && vars.BRANCH_CLEANUP == 'delete') || (github.event_name == 'workflow_dispatch' && inputs.delete) }}
+    steps:
+      - name: Delete branches whose work is on the default branch
+        run: |
+          set -euo pipefail
+          default=$(gh api "repos/$REPO" --jq .default_branch)
+
+          gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
+            --jq '.[] | .head.ref, .base.ref' | sort -u > in-use.txt
+          gh api --paginate "repos/$REPO/branches?per_page=100" \
+            --jq '.[] | select(.protected | not) | [.name, .commit.sha] | @tsv' > branches.tsv
+
+          : > gone.md
+          : > kept.md
+          while IFS=$'\t' read -r branch sha; do
+            case "$branch" in
+              "$default" | gh-pages | dependabot/*) continue ;;
+            esac
+            grep -qxF "$branch" in-use.txt && continue
+
+            reason=""
+            ahead=$(gh api "repos/$REPO/compare/$default...$branch" --jq .ahead_by 2>/dev/null) || ahead="?"
+            if [ "$ahead" = "0" ]; then
+              reason="nothing $default lacks"
+            else
+              head=$(jq -rn --arg h "$OWNER:$branch" '$h | @uri')
+              merged=$(gh api "repos/$REPO/pulls?state=closed&head=$head&per_page=100" \
+                --jq "[.[] | select(.merged_at != null and .head.sha == \"$sha\")][0].number // empty") || merged=""
+              [ -n "$merged" ] && reason="pull request #$merged merged, no commits since"
+            fi
+
+            if [ -z "$reason" ]; then
+              echo "- \`$branch\`: $ahead commits not on $default" >> kept.md
+            elif [ "$DELETE" = "true" ]; then
+              gh api -X DELETE "repos/$REPO/git/refs/heads/$branch" > /dev/null
+              echo "- \`$branch\`: $reason" >> gone.md
+            else
+              echo "- \`$branch\`: $reason" >> gone.md
+            fi
+          done < branches.tsv
+
+          {
+            if [ "$DELETE" = "true" ]; then echo "## Deleted"; else echo "## Would delete (listing only)"; fi
+            if [ -s gone.md ]; then cat gone.md; else echo "None."; fi
+            echo
+            echo "## Kept: work not on $default"
+            if [ -s kept.md ]; then cat kept.md; else echo "None."; fi
+          } >> "$GITHUB_STEP_SUMMARY"
